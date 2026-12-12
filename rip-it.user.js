@@ -519,20 +519,33 @@
     // </gif-encoder>
 
     function fetchBlob(url, onProgress) {
+        // plain page request as a second try (twimg video files allow it from x.com)
+        function viaPage() {
+            return fetch(url, { credentials: "omit" }).then(function (r) {
+                if (!r.ok) throw new Error("HTTP " + r.status);
+                return r.blob();
+            });
+        }
         return new Promise(function (resolve, reject) {
+            var why = "";
+            function fail() {
+                viaPage().then(resolve, function (e2) {
+                    reject(new Error("couldn't fetch the video (" + why + "; second try: " + e2.message + ")"));
+                });
+            }
             GM_xmlhttpRequest({
                 method: "GET",
                 url: url,
                 responseType: "blob",
-                headers: { Referer: location.origin + "/" },
                 timeout: 120000,
                 onprogress: function (p) { if (onProgress && p && p.total) onProgress(p.loaded / p.total); },
                 onload: function (res) {
+                    if (res.status >= 400) { why = "HTTP " + res.status; return fail(); }
                     if (res.response && res.response.size) resolve(res.response);
-                    else reject(new Error("the video came back empty"));
+                    else { why = "empty reply"; fail(); }
                 },
-                onerror: function () { reject(new Error("couldn't fetch the video")); },
-                ontimeout: function () { reject(new Error("fetching the video timed out")); }
+                onerror: function (e) { why = (e && (e.error || e.statusText)) || "blocked or network error"; fail(); },
+                ontimeout: function () { why = "timed out"; fail(); }
             });
         });
     }
