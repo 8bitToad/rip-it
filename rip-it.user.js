@@ -1,0 +1,564 @@
+// ==UserScript==
+// @name         rip-it
+// @namespace    rip-it.video.downloader
+// @version      1.1.0
+// @description  Download videos from X, TikTok, Instagram and Facebook straight from the page. YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
+// @match        https://*.youtube.com/*
+// @match        https://youtube.com/*
+// @match        https://youtu.be/*
+// @match        https://*.x.com/*
+// @match        https://x.com/*
+// @match        https://*.twitter.com/*
+// @match        https://twitter.com/*
+// @match        https://*.tiktok.com/*
+// @match        https://tiktok.com/*
+// @match        https://*.instagram.com/*
+// @match        https://instagram.com/*
+// @match        https://*.facebook.com/*
+// @match        https://facebook.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_download
+// @connect      cdn.syndication.twimg.com
+// @connect      *.twimg.com
+// @connect      *.fbcdn.net
+// @connect      *.cdninstagram.com
+// @connect      *.tiktokcdn.com
+// @connect      *.tiktokcdn-us.com
+// @connect      *.tiktok.com
+// @connect      *.tiktokv.com
+// @connect      *.akamaized.net
+// @connect      localhost
+// @connect      127.0.0.1
+// @noframes
+// @run-at       document-idle
+// @license      MIT
+// ==/UserScript==
+
+// Based on the MIT-licensed "All-in-One Video Downloader" by classccai, heavily reduced.
+//
+// What was removed on purpose:
+//  - Loader.to / SnapWC servers (your page URLs never leave your browser for a 3rd party)
+//  - hard-coded API keys, RSA/AES layer, @require libraries
+//  - tenzaa.com banners and links
+//  - (YouTube and audio-only are back, but via YOUR cobalt server, see COBALT_URL below)
+//  - Trusted Types policy overrides and innerHTML (UI is built with textContent only)
+//  - fetches of other pages with your login cookies
+//
+// Safety properties:
+//  - Only HTTPS media URLs on a small allow-list of video CDN hosts are ever downloaded.
+//  - Apart from those CDNs it only talks to X's own embed API (cdn.syndication.twimg.com)
+//    and to YOUR cobalt server (COBALT_URL). Requests to cobalt use alwaysProxy, and the
+//    script refuses to download any file that isn't served from your own cobalt origin.
+//  - No @updateURL / @downloadURL, so nothing updates this script behind your back.
+
+(function () {
+    "use strict";
+
+    var host = location.hostname;
+    var platform =
+        /(^|\.)(x|twitter)\.com$/.test(host) ? "twitter" :
+        /(^|\.)tiktok\.com$/.test(host) ? "tiktok" :
+        /(^|\.)instagram\.com$/.test(host) ? "instagram" :
+        /(^|\.)facebook\.com$/.test(host) ? "facebook" :
+        /(^|\.)(youtube\.com|youtu\.be)$/.test(host) ? "youtube" : "";
+    if (!platform) return;
+
+    // ---------------------------------------------------------------
+    // YOUR self-hosted cobalt server (https://github.com/imputnet/cobalt)
+    // If you change the host, also change the two "@connect localhost / 127.0.0.1"
+    // lines in the header to match. Leave the key empty unless YOUR instance needs one.
+    // ---------------------------------------------------------------
+    // Leave COBALT_URL empty if you don't run your own server (the "via your cobalt" rows
+    // are then hidden and only the "Open cobalt.tools" row is added).
+    var COBALT_URL = "";
+    var COBALT_API_KEY = "";
+
+    function isCobaltUrl(u) {
+        try { return new URL(u).origin === new URL(COBALT_URL).origin; } catch (e) { return false; }
+    }
+
+    function cobaltResolve(pageUrl, params) {
+        return new Promise(function (resolve, reject) {
+            var headers = { "Accept": "application/json", "Content-Type": "application/json" };
+            if (COBALT_API_KEY) headers["Authorization"] = "Api-Key " + COBALT_API_KEY;
+            var body = Object.assign({ url: pageUrl, alwaysProxy: true, filenameStyle: "basic" }, params);
+            GM_xmlhttpRequest({
+                method: "POST",
+                url: COBALT_URL,
+                headers: headers,
+                data: JSON.stringify(body),
+                timeout: 60000,
+                onload: function (res) {
+                    var d;
+                    try { d = JSON.parse(res.responseText); } catch (e) { return reject(new Error("Unexpected reply from cobalt")); }
+                    var item = null;
+                    if (d.status === "tunnel" || d.status === "redirect") item = d;
+                    else if (d.status === "picker" && d.picker) {
+                        item = d.picker.filter(function (p) { return p.type === "video"; })[0] || d.picker[0];
+                    } else if (d.status === "error") {
+                        return reject(new Error("cobalt: " + ((d.error && d.error.code) || "error")));
+                    } else {
+                        return reject(new Error("cobalt returned '" + d.status + "', which this script doesn't handle"));
+                    }
+                    if (!item || !isCobaltUrl(item.url)) return reject(new Error("Refusing a file URL that is not from your cobalt server"));
+                    var fn = item.filename ? String(item.filename).replace(/[\\/:*?"<>|]+/g, "_") : "";
+                    resolve({ url: item.url, filename: fn });
+                },
+                onerror: function () { reject(new Error("Can't reach your cobalt server at " + COBALT_URL + " (is it running?)")); },
+                ontimeout: function () { reject(new Error("cobalt timed out")); }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------
+    // URL helpers
+    // ---------------------------------------------------------------
+    var ALLOWED_HOST = /(^|\.)(twimg\.com|fbcdn\.net|cdninstagram\.com|tiktokcdn[a-z-]*\.com|tiktok\.com|tiktokv\.com|akamaized\.net)$/i;
+    var JUNK = /\/obj\/eden-|\/obj\/ies-|apk_new|avatar|profile_image|thumbnail|favicon|sprite|logo\.|\.(jpe?g|webp|png|gif|css|js|json|woff2?)(\?|$)/i;
+
+    function normalize(raw) {
+        if (!raw) return "";
+        var u = String(raw)
+            .replace(/\\u002F/gi, "/").replace(/\\u0026/gi, "&").replace(/\\u003D/gi, "=")
+            .replace(/\\u003F/gi, "?").replace(/\\u0025/gi, "%").replace(/\\u003A/gi, ":")
+            .replace(/\\\//g, "/").replace(/&amp;/g, "&");
+        return /^https:\/\//i.test(u) ? u : "";
+    }
+
+    function pushCandidate(list, raw, score) {
+        var u = normalize(raw);
+        if (!u || JUNK.test(u)) return;
+        try {
+            if (!ALLOWED_HOST.test(new URL(u).hostname)) return;
+        } catch (e) { return; }
+        list.push({ url: u, score: score || 0 });
+    }
+
+    function scoreByUrl(u) {
+        var s = 0;
+        if (/hd|1080|720|high/i.test(u)) s += 40;
+        if (/sd|360|low/i.test(u)) s -= 10;
+        if (/\.mp4/i.test(u)) s += 15;
+        if (/audio|\.m4a|\.mp3/i.test(u)) s -= 25;
+        return s;
+    }
+
+    function pickBest(list) {
+        var pool = list.filter(function (c) { return !/\.m3u8(\?|$)/i.test(c.url); });
+        if (!pool.length) return null;
+        pool.sort(function (a, b) { return b.score - a.score; });
+        return pool[0];
+    }
+
+    // ---------------------------------------------------------------
+    // Collectors
+    // ---------------------------------------------------------------
+    function collectFromVideoTags(list, scope) {
+        var nodes = (scope || document).querySelectorAll("video");
+        for (var i = 0; i < nodes.length; i++) {
+            var v = nodes[i];
+            var area = Math.min((v.videoWidth || 0) * (v.videoHeight || 0), 3840 * 2160) / 12000;
+            pushCandidate(list, v.currentSrc || v.src, 60 + area);
+            var sources = v.querySelectorAll("source");
+            for (var j = 0; j < sources.length; j++) pushCandidate(list, sources[j].src, 55 + area);
+        }
+    }
+
+    function collectMeta(list) {
+        ["og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream"].forEach(function (p) {
+            var m = document.querySelector('meta[property="' + p + '"], meta[name="' + p + '"]');
+            if (m && m.content) pushCandidate(list, m.content, 85);
+        });
+    }
+
+    function collectByPatterns(list, text, patterns, base) {
+        patterns.forEach(function (p) {
+            p.re.lastIndex = 0;
+            var m, guard = 0;
+            while ((m = p.re.exec(text)) !== null && guard < 20) {
+                guard++;
+                pushCandidate(list, m[1], base + p.weight + scoreByUrl(m[1]));
+            }
+        });
+    }
+
+    var FB_PATTERNS = [
+        { re: /"playable_url_quality_hd"\s*:\s*"([^"]+)"/g, weight: 50 },
+        { re: /"browser_native_hd_url"\s*:\s*"([^"]+)"/g, weight: 48 },
+        { re: /"playable_url"\s*:\s*"([^"]+)"/g, weight: 35 },
+        { re: /"browser_native_sd_url"\s*:\s*"([^"]+)"/g, weight: 30 },
+        { re: /hd_src\s*:\s*"([^"]+)"/g, weight: 45 },
+        { re: /sd_src\s*:\s*"([^"]+)"/g, weight: 25 },
+        { re: /"progressive_url"\s*:\s*"([^"]+)"/g, weight: 40 }
+    ];
+    var IG_PATTERNS = [
+        { re: /"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"([^"]+)"/g, weight: 55 },
+        { re: /"video_url"\s*:\s*"([^"]+)"/g, weight: 50 }
+    ];
+
+    // ---------------------------------------------------------------
+    // Per-platform extraction
+    // ---------------------------------------------------------------
+    var titleHint = "";
+
+    function extractFacebook(videoEl) {
+        var list = [];
+        if (videoEl) collectFromVideoTags(list, videoEl.parentElement || document);
+        if (!list.length) collectFromVideoTags(list, document);
+        collectMeta(list);
+        collectByPatterns(list, document.documentElement.innerHTML, FB_PATTERNS, 20);
+        return pickBest(list);
+    }
+
+    function extractInstagram(videoEl) {
+        var list = [];
+        var onPostPage = /^\/(p|reel|reels|tv)\//.test(location.pathname);
+        if (onPostPage) {
+            var m = document.documentElement.innerHTML.match(/"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"([^"]+)"/);
+            if (m) pushCandidate(list, m[1], 999);
+        }
+        if (videoEl) collectFromVideoTags(list, videoEl.closest("article") || document);
+        if (!list.length) collectFromVideoTags(list, document);
+        collectMeta(list);
+        collectByPatterns(list, document.documentElement.innerHTML, IG_PATTERNS, 20);
+        return pickBest(list);
+    }
+
+    function extractTikTok() {
+        var list = [];
+        collectMeta(list);
+        collectFromVideoTags(list, document);
+        var scripts = document.querySelectorAll(
+            'script[id="__UNIVERSAL_DATA_FOR_REHYDRATION__"], script[id="SIGI_STATE"], script[id="__NEXT_DATA__"]');
+        for (var i = 0; i < scripts.length; i++) {
+            var raw = scripts[i].textContent || "";
+            ["playAddr", "play_addr", "downloadAddr", "download_addr"].forEach(function (k, idx) {
+                var m = raw.match(new RegExp('"' + k + '"\\s*:\\s*"([^"]+)"'));
+                if (m) pushCandidate(list, m[1], 95 - idx * 3);
+            });
+        }
+        return pickBest(list);
+    }
+
+    function statusId(videoEl) {
+        var article = videoEl && videoEl.closest("article");
+        if (article) {
+            var links = article.querySelectorAll('a[href*="/status/"]');
+            for (var i = 0; i < links.length; i++) {
+                var m = links[i].getAttribute("href").match(/\/status\/(\d{6,25})/);
+                if (m) return m[1];
+            }
+        }
+        var l = location.pathname.match(/\/status\/(\d{6,25})/);
+        return l ? l[1] : null;
+    }
+
+    // X only streams HLS to its player; its own embed endpoint still lists the plain MP4 files.
+    function twitterVariants(id) {
+        return new Promise(function (resolve) {
+            if (!id) return resolve([]);
+            GM_xmlhttpRequest({
+                method: "GET",
+                url: "https://cdn.syndication.twimg.com/tweet-result?id=" + id + "&lang=en&token=x",
+                timeout: 12000,
+                onload: function (res) {
+                    try {
+                        var data = JSON.parse(res.responseText);
+                        if (data.text) titleHint = String(data.text).slice(0, 80);
+                        var out = [];
+                        ((data.video && data.video.variants) || []).forEach(function (v) {
+                            var list = [];
+                            pushCandidate(list, v.src, 0);
+                            if (!list.length || /\.m3u8(\?|$)/i.test(list[0].url)) return;
+                            var d = list[0].url.match(/\/(\d{2,4})x(\d{2,4})\//);
+                            out.push({ url: list[0].url, height: d ? parseInt(d[2], 10) : 0 });
+                        });
+                        out.sort(function (a, b) { return b.height - a.height; });
+                        resolve(out);
+                    } catch (e) { resolve([]); }
+                },
+                onerror: function () { resolve([]); },
+                ontimeout: function () { resolve([]); }
+            });
+        });
+    }
+
+    async function getNativeOptions(videoEl) {
+        titleHint = "";
+        if (platform === "twitter") {
+            var vs = await twitterVariants(statusId(videoEl));
+            if (vs.length) {
+                return vs.map(function (v) {
+                    return { label: v.height ? v.height + "p MP4" : "MP4", url: v.url };
+                });
+            }
+            var list = [];
+            collectMeta(list);
+            collectFromVideoTags(list, document);
+            var b = pickBest(list);
+            return b ? [{ label: "Best available", url: b.url }] : [];
+        }
+        var best = null;
+        if (platform === "facebook") best = extractFacebook(videoEl);
+        else if (platform === "instagram") best = extractInstagram(videoEl);
+        else if (platform === "tiktok") best = extractTikTok();
+        return best ? [{ label: "Best available", url: best.url }] : [];
+    }
+
+    function pageUrlFor(videoEl) {
+        if (platform === "twitter") {
+            var id = statusId(videoEl);
+            if (id) return "https://x.com/i/status/" + id;
+        }
+        return location.origin + location.pathname + location.search;
+    }
+
+    // Direct page-derived links first; your cobalt server fills in what the page can't give
+    // (all of YouTube, audio-only, and any video the page doesn't expose as a plain file).
+    async function getOptions(videoEl) {
+        var opts = await getNativeOptions(videoEl);
+        var pageUrl = pageUrlFor(videoEl);
+        var rows = [];
+        if (COBALT_URL) {
+            if (!opts.length) {
+                [["Best quality", "max"], ["1080p", "1080"], ["720p", "720"], ["480p", "480"]].forEach(function (q) {
+                    rows.push({ label: q[0] + " (via your cobalt)", cobalt: { pageUrl: pageUrl, params: { videoQuality: q[1] } } });
+                });
+            }
+            rows.push({ label: "Audio only MP3 (via your cobalt)", cobalt: { pageUrl: pageUrl, params: { downloadMode: "audio", audioFormat: "mp3" } } });
+        }
+        // Official cobalt.tools website: copies this page's link, opens the site, you paste and download.
+        rows.push({ label: "YouTube / audio / other: cobalt.tools", web: "https://cobalt.tools/", pageUrl: pageUrl });
+        return opts.concat(rows);
+    }
+
+    function resolveOpt(opt) {
+        if (opt.url) return Promise.resolve({ url: opt.url, filename: "" });
+        return cobaltResolve(opt.cobalt.pageUrl, opt.cobalt.params);
+    }
+
+    // ---------------------------------------------------------------
+    // File name + download
+    // ---------------------------------------------------------------
+    function cleanTitle(raw) {
+        return String(raw || "")
+            .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF\uFFFD]/g, "")
+            .replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")
+            .replace(/[\u2600-\u27BF\u2B00-\u2BFF\uFE0F]/g, "")
+            .replace(/^\(\d+\)\s*/, "")
+            .replace(/\s+/g, " ").trim();
+    }
+
+    function buildName(label) {
+        var cands = [titleHint];
+        var og = document.querySelector('meta[property="og:title"]');
+        if (og) cands.push(og.content);
+        cands.push(document.title);
+        var title = "";
+        for (var i = 0; i < cands.length; i++) {
+            var c = cleanTitle(cands[i]);
+            if (c.length >= 3 && !/^(facebook|instagram|tiktok|twitter|x|watch|reels?)$/i.test(c)) { title = c; break; }
+        }
+        if (!title) title = platform + "_" + String(Date.now()).slice(-8);
+        var base = title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 70).trim() || "video";
+        return base + "_" + label.replace(/[^\w.-]+/g, "") + ".mp4";
+    }
+
+    function saveFile(url, name, onProgress) {
+        return new Promise(function (resolve, reject) {
+            if (typeof GM_download !== "function") return reject(new Error("GM_download unavailable"));
+            GM_download({
+                url: url,
+                name: name,
+                saveAs: false,
+                headers: { Referer: location.origin + "/" },
+                onprogress: function (p) { if (onProgress && p) onProgress(p); },
+                onload: function () { resolve(true); },
+                onerror: function (e) { reject(new Error((e && (e.error || e.details)) || "Download failed")); },
+                ontimeout: function () { reject(new Error("Download timed out")); }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------
+    // UI (DOM APIs only, no innerHTML)
+    // ---------------------------------------------------------------
+    var css = [
+        "#svd-btn{position:fixed;z-index:2147483640;width:40px;height:40px;border-radius:50%;display:none;align-items:center;justify-content:center;background:rgba(20,20,20,.88);color:#fff;border:1px solid rgba(255,255,255,.3);cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.5)}",
+        "#svd-btn:hover{background:#dc2626}",
+        "#svd-btn svg{width:22px;height:22px;fill:currentColor;pointer-events:none}",
+        "#svd-panel{position:fixed;right:20px;bottom:20px;z-index:2147483645;width:340px;max-width:calc(100vw - 40px);display:none;flex-direction:column;gap:8px;padding:14px;border-radius:14px;background:#0f172a;color:#f1f5f9;font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 12px 36px rgba(0,0,0,.6);border:1px solid rgba(255,255,255,.14)}",
+        "#svd-panel .svd-head{display:flex;justify-content:space-between;align-items:center;font-weight:700}",
+        "#svd-panel .svd-x{background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer}",
+        "#svd-panel .svd-row{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:rgba(30,41,59,.7);border-radius:8px}",
+        "#svd-panel .svd-line{display:flex;justify-content:space-between;align-items:center;gap:8px}",
+        "#svd-panel button.svd-b{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}",
+        "#svd-panel button.svd-c{background:rgba(255,255,255,.1)}",
+        "#svd-panel .svd-note{color:#94a3b8;font-size:12px}"
+    ].join("\n");
+    var styleEl = document.createElement("style");
+    styleEl.textContent = css;
+    (document.head || document.documentElement).appendChild(styleEl);
+
+    function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+
+    var btn = el("div");
+    btn.id = "svd-btn";
+    btn.title = "rip-it: download video";
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    var pth = document.createElementNS(ns, "path");
+    pth.setAttribute("d", "M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z");
+    svg.appendChild(pth);
+    btn.appendChild(svg);
+    document.body.appendChild(btn);
+
+    var panel = el("div");
+    panel.id = "svd-panel";
+    document.body.appendChild(panel);
+
+    function closePanel() { panel.style.display = "none"; }
+
+    function renderRow(opt) {
+        var row = el("div", "svd-row");
+        var line = el("div", "svd-line");
+        line.appendChild(el("span", null, opt.label));
+        var actions = el("span");
+        var dl = el("button", "svd-b", "Download");
+        var cp = el("button", "svd-b svd-c", "Copy link");
+        cp.style.marginLeft = "6px";
+        actions.appendChild(dl);
+        actions.appendChild(cp);
+        line.appendChild(actions);
+        var status = el("div", "svd-note", "");
+        row.appendChild(line);
+        row.appendChild(status);
+
+        if (opt.web) {
+            dl.textContent = "Open";
+            cp.style.display = "none";
+            dl.addEventListener("click", function () {
+                navigator.clipboard.writeText(opt.pageUrl).then(function () {
+                    status.textContent = "Link copied. Paste it (Ctrl+V) into cobalt.tools.";
+                }).catch(function () {
+                    status.textContent = "Couldn't copy automatically. Link: " + opt.pageUrl;
+                });
+                window.open(opt.web, "_blank", "noopener");
+            });
+            return row;
+        }
+
+        dl.addEventListener("click", function () {
+            dl.disabled = true;
+            status.textContent = opt.cobalt ? "Asking your cobalt server..." : "Starting download...";
+            resolveOpt(opt).then(function (r) {
+                status.textContent = "Downloading...";
+                var name = r.filename || buildName(opt.label.replace(/\s*\(via.*$/, ""));
+                return saveFile(r.url, name, function (p) {
+                    if (p.total) status.textContent = Math.round((p.loaded / p.total) * 100) + "%";
+                });
+            }).then(function () {
+                status.textContent = "Saved.";
+                dl.disabled = false;
+            }).catch(function (err) {
+                dl.disabled = false;
+                if (opt.url) {
+                    status.textContent = "Browser download failed (" + err.message + "). Opening the file in a new tab instead.";
+                    window.open(opt.url, "_blank", "noopener");
+                } else {
+                    status.textContent = "Failed: " + err.message;
+                }
+            });
+        });
+        cp.addEventListener("click", function () {
+            resolveOpt(opt).then(function (r) {
+                return navigator.clipboard.writeText(r.url);
+            }).then(function () {
+                cp.textContent = "Copied";
+                setTimeout(function () { cp.textContent = "Copy link"; }, 1500);
+            }).catch(function (err) {
+                status.textContent = "Failed: " + err.message;
+            });
+        });
+        return row;
+    }
+
+    async function openPanel(videoEl) {
+        panel.textContent = "";
+        var head = el("div", "svd-head");
+        head.appendChild(el("span", null, "rip-it"));
+        var x = el("button", "svd-x", "\u00D7");
+        x.addEventListener("click", closePanel);
+        head.appendChild(x);
+        panel.appendChild(head);
+        var msg = el("div", "svd-note", "Looking for the video file...");
+        panel.appendChild(msg);
+        panel.style.display = "flex";
+
+        var opts = [];
+        try { opts = await getOptions(videoEl); } catch (e) { opts = []; }
+        msg.remove();
+        if (!opts.length) {
+            panel.appendChild(el("div", "svd-note",
+                "No direct file found. This video probably streams in a format that can't be saved this way " +
+                "(or is private). Try yt-dlp for this one."));
+            return;
+        }
+        opts.forEach(function (o) { panel.appendChild(renderRow(o)); });
+        panel.appendChild(el("div", "svd-note", "Direct rows come from the site's own CDN; \"via your cobalt\" rows go through your own server only."));
+    }
+
+    // ---------------------------------------------------------------
+    // Hover detection
+    // ---------------------------------------------------------------
+    var activeVideo = null, mx = -1, my = -1, ticking = false;
+
+    function positionButton() {
+        if (document.fullscreenElement || !activeVideo) { btn.style.display = "none"; return; }
+        var r = activeVideo.getBoundingClientRect();
+        var left = Math.min(Math.max(5, r.left + r.width / 2 - 20), window.innerWidth - 45);
+        var top = Math.min(Math.max(5, r.top + 15), window.innerHeight - 45);
+        btn.style.left = left + "px";
+        btn.style.top = top + "px";
+        btn.style.display = "flex";
+    }
+
+    function checkHover() {
+        ticking = false;
+        if (document.fullscreenElement) { btn.style.display = "none"; return; }
+        var b = btn.getBoundingClientRect();
+        if (btn.style.display === "flex" && mx >= b.left && mx <= b.right && my >= b.top && my <= b.bottom) return;
+        var found = null;
+        var vids = document.querySelectorAll("video");
+        for (var i = 0; i < vids.length; i++) {
+            var r = vids[i].getBoundingClientRect();
+            if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom && r.width > 80 && r.height > 80) {
+                found = vids[i];
+                break;
+            }
+        }
+        activeVideo = found;
+        positionButton();
+    }
+
+    window.addEventListener("mousemove", function (e) {
+        mx = e.clientX; my = e.clientY;
+        if (!ticking) { ticking = true; requestAnimationFrame(checkHover); }
+    }, true);
+
+    window.addEventListener("scroll", function () {
+        if (activeVideo) positionButton();
+    }, { passive: true, capture: true });
+
+    btn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        openPanel(activeVideo);
+    });
+})();
