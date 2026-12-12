@@ -1,35 +1,36 @@
-# rip-it: video downloader
- 
-a small userscript that adds a download button to videos on x (twitter), tiktok, instagram, facebook and youtube.
- 
-hover a video, click the button, pick an option.
- 
+# rip-it
+
+a small userscript that adds a download button to videos, images and gifs on x (twitter), tiktok, instagram, facebook and youtube.
+
+hover a video or picture, click the button, pick an option.
+
 ## how it works
- 
+
 - **x, tiktok, instagram, facebook:** reads the video file link straight from the page and downloads it from the site's own cdn. nothing is sent to a third-party server.
+- **images and gifs:** pictures get a button too. on x it offers the original-size file and a large version; elsewhere it grabs the largest version the page has. real .gif files are saved as .gif. x "gifs" are really short mp4 videos, so they download as mp4. nothing is converted.
 - **youtube and audio-only:** a "cobalt.tools" row copies the page link and opens the official [cobalt.tools](https://cobalt.tools/) site. paste it there and download.
 - **optional:** if you run your own [cobalt](https://github.com/imputnet/cobalt) server, set `COBALT_URL` near the top of the script (and update the two `@connect` lines in the header) to get one-click youtube and mp3 downloads through your own server.
- 
+
 ## install
- 
+
 1. install a userscript manager such as tampermonkey or violentmonkey.
 2. create a new script and paste in `rip-it.user.js`.
- 
+
 ## safety
- 
+
 - no third-party download servers, no api keys, no ads, no tracking.
 - only downloads https files from a short list of video cdn hosts (plus your own cobalt server if you set one).
 - the only other request is to x's own embed api, to find its mp4 links.
 - the interface is built without `innerHTML`.
 - no `@updateURL` or `@downloadURL`, so it never updates itself. read the code before you update by hand.
- 
+
 ## limits
- 
+
 - direct downloads only work when the page exposes a plain video file. sites change their code often, so a site may stop working. when that happens the panel says so and the cobalt.tools row is the fallback.
+- the button only shows on pictures at least 200px wide, so avatars, icons and emoji are skipped.
 - tested against mocked pages only, not the live sites.
 - downloading from these sites may break their terms of service, and downloading copyrighted content may be illegal where you live. use it responsibly.
- 
+
 ## credit and license
- 
+
 based on the mit-licensed "all-in-one video downloader" userscript by classccai, heavily rewritten and reduced. released under the mit license.
- 
