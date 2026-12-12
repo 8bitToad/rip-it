@@ -2,7 +2,7 @@
 // @name         rip-it
 // @namespace    rip-it.video.downloader
 // @version      1.1.0
-// @description  Download videos, images and gifs from X, TikTok, Instagram and Facebook straight from the page. YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
+// @description  Download videos, images and gifs from X, TikTok, Instagram and Facebook straight from the page (X videos can also be saved as a gif, converted in your browser). YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
 // @match        https://*.youtube.com/*
 // @match        https://youtube.com/*
 // @match        https://youtu.be/*
@@ -289,7 +289,7 @@
             var vs = await twitterVariants(statusId(videoEl));
             if (vs.length) {
                 return vs.map(function (v) {
-                    return { label: v.height ? v.height + "p MP4" : "MP4", url: v.url };
+                    return { label: v.height ? v.height + "p MP4" : "MP4", url: v.url, height: v.height };
                 });
             }
             var list = [];
@@ -384,6 +384,15 @@
         var opts = await getNativeOptions(videoEl);
         var pageUrl = pageUrlFor(videoEl);
         var rows = [];
+        var gifRows = [];
+        if (platform === "twitter" && opts.length) {
+            // convert the smallest mp4 that is still >= 320px tall (fast, and gifs get scaled down anyway)
+            var src = opts[0];
+            for (var gi = opts.length - 1; gi >= 0; gi--) {
+                if (opts[gi].height >= 320) { src = opts[gi]; break; }
+            }
+            gifRows.push({ label: "gif (converted in your browser)", gif: { url: src.url } });
+        }
         if (COBALT_URL) {
             if (!opts.length) {
                 [["Best quality", "max"], ["1080p", "1080"], ["720p", "720"], ["480p", "480"]].forEach(function (q) {
@@ -394,7 +403,7 @@
         }
         // Official cobalt.tools website: copies this page's link, opens the site, you paste and download.
         rows.push({ label: "YouTube / audio / other: cobalt.tools", web: "https://cobalt.tools/", pageUrl: pageUrl });
-        return opts.concat(rows);
+        return opts.concat(gifRows, rows);
     }
 
     function resolveOpt(opt) {
@@ -427,6 +436,168 @@
         if (!title) title = platform + "_" + String(Date.now()).slice(-8);
         var base = title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 70).trim() || "video";
         return base + "_" + label.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "") + "." + (ext || "mp4");
+    }
+
+    // ---------------------------------------------------------------
+    // mp4 -> gif, done entirely in your browser (no server, no library)
+    // ---------------------------------------------------------------
+    var GIF_MAX_W = 400, GIF_FPS = 10, GIF_MAX_SEC = 15, GIF_MAX_FRAMES = 150;
+
+    // <gif-encoder>
+    var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+    // fixed 6 x 7 x 6 colour cube (252 colours) so every frame shares one palette
+    function gifPalette() {
+        var p = new Uint8Array(768);
+        for (var r = 0; r < 6; r++) for (var g = 0; g < 7; g++) for (var b = 0; b < 6; b++) {
+            var i = (r * 42 + g * 6 + b) * 3;
+            p[i] = r * 51; p[i + 1] = Math.round(g * 255 / 6); p[i + 2] = b * 51;
+        }
+        return p;
+    }
+
+    // rgba pixels -> palette indices, with a 4x4 ordered dither so gradients don't band
+    function quantize(rgba, w, h) {
+        var out = new Uint8Array(w * h);
+        for (var y = 0; y < h; y++) {
+            for (var x = 0; x < w; x++) {
+                var o = y * w + x, p = o * 4, t = BAYER[(y & 3) * 4 + (x & 3)] / 16 - 0.5;
+                var r = Math.round(Math.min(255, Math.max(0, rgba[p] + t * 51)) / 51);
+                var g = Math.round(Math.min(255, Math.max(0, rgba[p + 1] + t * 42.5)) / 42.5);
+                var b = Math.round(Math.min(255, Math.max(0, rgba[p + 2] + t * 51)) / 51);
+                out[o] = r * 42 + g * 6 + b;
+            }
+        }
+        return out;
+    }
+
+    function lzw(idx) {
+        var out = [], cur = 0, shift = 0, size = 9, next = 258, table = new Map();
+        function put(code) {
+            cur |= code << shift;
+            shift += size;
+            while (shift >= 8) { out.push(cur & 255); cur >>>= 8; shift -= 8; }
+        }
+        put(256);
+        var prefix = idx[0];
+        for (var i = 1; i < idx.length; i++) {
+            var k = idx[i], key = (prefix << 8) | k, code = table.get(key);
+            if (code === undefined) {
+                put(prefix);
+                if (next === 4096) { put(256); table.clear(); next = 258; size = 9; }
+                else { if (next >= (1 << size)) size++; table.set(key, next++); }
+                prefix = k;
+            } else {
+                prefix = code;
+            }
+        }
+        put(prefix);
+        put(257);
+        if (shift > 0) out.push(cur & 255);
+        return out;
+    }
+
+    function gifBytes(frames, w, h, delayCs) {
+        var parts = [];
+        parts.push(new Uint8Array([71, 73, 70, 56, 57, 97, w & 255, w >> 8, h & 255, h >> 8, 0xF7, 0, 0]));
+        parts.push(gifPalette());
+        parts.push(new Uint8Array([0x21, 0xFF, 0x0B, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0]));
+        frames.forEach(function (f) {
+            parts.push(new Uint8Array([0x21, 0xF9, 4, 0x04, delayCs & 255, delayCs >> 8, 0, 0]));
+            parts.push(new Uint8Array([0x2C, 0, 0, 0, 0, w & 255, w >> 8, h & 255, h >> 8, 0, 8]));
+            var data = lzw(f);
+            for (var i = 0; i < data.length; i += 255) {
+                var chunk = data.slice(i, i + 255);
+                parts.push(new Uint8Array([chunk.length]));
+                parts.push(new Uint8Array(chunk));
+            }
+            parts.push(new Uint8Array([0]));
+        });
+        parts.push(new Uint8Array([0x3B]));
+        return parts;
+    }
+    // </gif-encoder>
+
+    function fetchBlob(url, onProgress) {
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: "GET",
+                url: url,
+                responseType: "blob",
+                headers: { Referer: location.origin + "/" },
+                timeout: 120000,
+                onprogress: function (p) { if (onProgress && p && p.total) onProgress(p.loaded / p.total); },
+                onload: function (res) {
+                    if (res.response && res.response.size) resolve(res.response);
+                    else reject(new Error("the video came back empty"));
+                },
+                onerror: function () { reject(new Error("couldn't fetch the video")); },
+                ontimeout: function () { reject(new Error("fetching the video timed out")); }
+            });
+        });
+    }
+
+    function seekTo(v, t) {
+        return new Promise(function (resolve) {
+            if (Math.abs(v.currentTime - t) < 0.001) return resolve();
+            var done = false;
+            function finish() { if (!done) { done = true; v.removeEventListener("seeked", finish); resolve(); } }
+            v.addEventListener("seeked", finish);
+            setTimeout(finish, 4000);
+            v.currentTime = t;
+        });
+    }
+
+    async function convertToGif(url, onStatus) {
+        var blob = await fetchBlob(url, function (f) { onStatus("Fetching video " + Math.round(f * 100) + "%"); });
+        var objUrl = URL.createObjectURL(blob);
+        var v = document.createElement("video");
+        try {
+            v.muted = true;
+            v.playsInline = true;
+            v.preload = "auto";
+            await new Promise(function (resolve, reject) {
+                v.onloadeddata = resolve;
+                v.onerror = function () { reject(new Error("this browser can't decode the video")); };
+                v.src = objUrl;
+            });
+            if (!isFinite(v.duration) || !v.videoWidth) throw new Error("couldn't read the video");
+            var dur = Math.min(v.duration, GIF_MAX_SEC);
+            var n = Math.max(1, Math.min(GIF_MAX_FRAMES, Math.floor(dur * GIF_FPS)));
+            var delay = Math.max(2, Math.round(100 * dur / n));
+            var scale = Math.min(1, GIF_MAX_W / v.videoWidth);
+            var w = Math.max(2, Math.round(v.videoWidth * scale));
+            var h = Math.max(2, Math.round(v.videoHeight * scale));
+            var canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            var ctx = canvas.getContext("2d", { willReadFrequently: true });
+            var frames = [];
+            for (var i = 0; i < n; i++) {
+                onStatus("Converting " + Math.round((i / n) * 100) + "%");
+                await seekTo(v, Math.min((i * dur) / n, Math.max(0, v.duration - 0.05)));
+                ctx.drawImage(v, 0, 0, w, h);
+                frames.push(quantize(ctx.getImageData(0, 0, w, h).data, w, h));
+            }
+            onStatus("Packing gif...");
+            return new Blob(gifBytes(frames, w, h, delay), { type: "image/gif" });
+        } finally {
+            URL.revokeObjectURL(objUrl);
+            v.removeAttribute("src");
+            v.load();
+        }
+    }
+
+    function saveBlob(blob, name) {
+        var u = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = u;
+        a.download = name;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(u); }, 60000);
     }
 
     function saveFile(url, name, onProgress) {
@@ -504,6 +675,21 @@
         var status = el("div", "svd-note", "");
         row.appendChild(line);
         row.appendChild(status);
+
+        if (opt.gif) {
+            cp.style.display = "none";
+            dl.addEventListener("click", function () {
+                dl.disabled = true;
+                status.textContent = "Starting...";
+                convertToGif(opt.gif.url, function (t) { status.textContent = t; }).then(function (blob) {
+                    saveBlob(blob, buildName("gif", "gif"));
+                    status.textContent = "Saved (" + (blob.size / 1048576).toFixed(1) + " MB). Short clips only: max " + GIF_MAX_SEC + "s, " + GIF_MAX_W + "px wide.";
+                }).catch(function (err) {
+                    status.textContent = "Failed: " + err.message;
+                }).then(function () { dl.disabled = false; });
+            });
+            return row;
+        }
 
         if (opt.web) {
             dl.textContent = "Open";
