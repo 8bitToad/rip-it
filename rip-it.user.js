@@ -46,6 +46,10 @@
 //
 // Safety properties:
 //  - Only HTTPS media URLs on a small allow-list of video CDN hosts are ever downloaded.
+//  - The "cobalt.tools" and "gif via ezgif.com" rows are manual: only when you click one is a link
+//    copied and that website opened. The script itself sends nothing there; once you paste the
+//    link, that site can see it.
+//  - The gif row converts the mp4 right in your browser with a small built-in encoder.
 //  - Apart from those CDNs it only talks to X's own embed API (cdn.syndication.twimg.com)
 //    and to YOUR cobalt server (COBALT_URL). Requests to cobalt use alwaysProxy, and the
 //    script refuses to download any file that isn't served from your own cobalt origin.
@@ -385,6 +389,7 @@
         var pageUrl = pageUrlFor(videoEl);
         var rows = [];
         var gifRows = [];
+        var ezgifRow = null;
         if (platform === "twitter" && opts.length) {
             // convert the smallest mp4 that is still >= 320px tall (fast, and gifs get scaled down anyway)
             var src = opts[0];
@@ -392,6 +397,14 @@
                 if (opts[gi].height >= 320) { src = opts[gi]; break; }
             }
             gifRows.push({ label: "gif (converted in your browser)", gif: { url: src.url } });
+            // Second option, third party: only runs when you click. The mp4 link is copied and ezgif.com
+            // opens; you paste it into its "enter direct video URL" box. ezgif sees that link.
+            ezgifRow = {
+                label: "gif via ezgif.com (third party)",
+                web: "https://ezgif.com/video-to-gif",
+                pageUrl: src.url,
+                hint: "Video link copied. On ezgif, paste it into \"Or enter direct video URL\" (Ctrl+V), then convert."
+            };
         }
         if (COBALT_URL) {
             if (!opts.length) {
@@ -401,6 +414,7 @@
             }
             rows.push({ label: "Audio only MP3 (via your cobalt)", cobalt: { pageUrl: pageUrl, params: { downloadMode: "audio", audioFormat: "mp3" } } });
         }
+        if (ezgifRow) rows.push(ezgifRow);
         // Official cobalt.tools website: copies this page's link, opens the site, you paste and download.
         rows.push({ label: "YouTube / audio / other: cobalt.tools", web: "https://cobalt.tools/", pageUrl: pageUrl });
         return opts.concat(gifRows, rows);
@@ -441,7 +455,9 @@
     // ---------------------------------------------------------------
     // mp4 -> gif, done entirely in your browser (no server, no library)
     // ---------------------------------------------------------------
-    var GIF_MAX_W = 400, GIF_FPS = 10, GIF_MAX_SEC = 15, GIF_MAX_FRAMES = 150;
+    // phone-friendly limits: even width/height (video converters in chat apps need that),
+    // and a cap on width x height x frames so galleries can decode the whole animation in memory
+    var GIF_MAX_SIDE = 480, GIF_FPS = 10, GIF_MAX_SEC = 15, GIF_MAX_FRAMES = 150, GIF_MAX_PIXELS = 20000000;
 
     // <gif-encoder>
     var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
@@ -576,11 +592,11 @@
             });
             if (!isFinite(v.duration) || !v.videoWidth) throw new Error("couldn't read the video");
             var dur = Math.min(v.duration, GIF_MAX_SEC);
-            var n = Math.max(1, Math.min(GIF_MAX_FRAMES, Math.floor(dur * GIF_FPS)));
+            var scale = Math.min(1, GIF_MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
+            var w = Math.max(2, 2 * Math.floor((v.videoWidth * scale) / 2));
+            var h = Math.max(2, 2 * Math.floor((v.videoHeight * scale) / 2));
+            var n = Math.max(1, Math.min(GIF_MAX_FRAMES, Math.floor(dur * GIF_FPS), Math.floor(GIF_MAX_PIXELS / (w * h))));
             var delay = Math.max(2, Math.round(100 * dur / n));
-            var scale = Math.min(1, GIF_MAX_W / v.videoWidth);
-            var w = Math.max(2, Math.round(v.videoWidth * scale));
-            var h = Math.max(2, Math.round(v.videoHeight * scale));
             var canvas = document.createElement("canvas");
             canvas.width = w;
             canvas.height = h;
@@ -696,7 +712,7 @@
                 status.textContent = "Starting...";
                 convertToGif(opt.gif.url, function (t) { status.textContent = t; }).then(function (blob) {
                     saveBlob(blob, buildName("gif", "gif"));
-                    status.textContent = "Saved (" + (blob.size / 1048576).toFixed(1) + " MB). Short clips only: max " + GIF_MAX_SEC + "s, " + GIF_MAX_W + "px wide.";
+                    status.textContent = "Saved (" + (blob.size / 1048576).toFixed(1) + " MB). Short clips only: max " + GIF_MAX_SEC + "s, " + GIF_MAX_SIDE + "px on the long side.";
                 }).catch(function (err) {
                     status.textContent = "Failed: " + err.message;
                 }).then(function () { dl.disabled = false; });
@@ -709,7 +725,7 @@
             cp.style.display = "none";
             dl.addEventListener("click", function () {
                 navigator.clipboard.writeText(opt.pageUrl).then(function () {
-                    status.textContent = "Link copied. Paste it (Ctrl+V) into cobalt.tools.";
+                    status.textContent = opt.hint || "Link copied. Paste it (Ctrl+V) into cobalt.tools.";
                 }).catch(function () {
                     status.textContent = "Couldn't copy automatically. Link: " + opt.pageUrl;
                 });
