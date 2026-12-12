@@ -2,7 +2,7 @@
 // @name         rip-it
 // @namespace    rip-it.video.downloader
 // @version      1.1.0
-// @description  Download videos from X, TikTok, Instagram and Facebook straight from the page. YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
+// @description  Download videos, images and gifs from X, TikTok, Instagram and Facebook straight from the page. YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
 // @match        https://*.youtube.com/*
 // @match        https://youtube.com/*
 // @match        https://youtu.be/*
@@ -305,6 +305,70 @@
         return best ? [{ label: "Best available", url: best.url }] : [];
     }
 
+    // ---------------------------------------------------------------
+    // Images and gifs
+    // (x "gifs" are really mp4 files and go through the video path above; real .gif
+    //  files are saved as .gif. Nothing is converted.)
+    // ---------------------------------------------------------------
+    var IMG_JUNK = /profile_images|avatar|emoji|hashflags|_thumb\/|sprite|favicon|logo\.|\/rsrc\.php|static\.xx\.fbcdn\.net/i;
+
+    function imageEligible(img) {
+        var src = img.currentSrc || img.src || "";
+        if (!/^https:\/\//i.test(src) || IMG_JUNK.test(src)) return false;
+        try { if (!ALLOWED_HOST.test(new URL(src).hostname)) return false; } catch (e) { return false; }
+        return (img.naturalWidth || 0) >= 200 && (img.naturalHeight || 0) >= 200;
+    }
+
+    function largestFromSrcset(img) {
+        var ss = img.getAttribute("srcset");
+        if (!ss) return "";
+        var best = "", bestN = -1;
+        ss.split(/,\s+/).forEach(function (part) {
+            var bits = part.trim().split(/\s+/);
+            if (!bits[0]) return;
+            var n = parseFloat(bits[1]) || 1;
+            if (n > bestN) { bestN = n; best = bits[0]; }
+        });
+        return best;
+    }
+
+    function imageExt(u) {
+        try {
+            var url = new URL(u);
+            var f = url.searchParams.get("format");
+            if (f && /^(jpe?g|png|webp|gif)$/i.test(f)) return f.toLowerCase().replace("jpeg", "jpg");
+            var m = url.pathname.match(/\.(jpe?g|png|webp|gif|avif)$/i);
+            if (m) return m[1].toLowerCase().replace("jpeg", "jpg");
+        } catch (e) { /* fall through */ }
+        return "jpg";
+    }
+
+    // pbs.twimg.com serves the same picture at several sizes; name=orig is the untouched upload.
+    function twitterImageRows(u) {
+        var url = new URL(u);
+        if (url.hostname !== "pbs.twimg.com" || url.pathname.indexOf("/media/") !== 0) return null;
+        var m = url.pathname.match(/\.(jpe?g|png|webp)$/i);
+        var fmt = url.searchParams.get("format") || (m ? m[1].toLowerCase().replace("jpeg", "jpg") : "jpg");
+        var path = url.pathname.replace(/\.(jpe?g|png|webp)$/i, "");
+        return [["orig", "image: original size"], ["large", "image: large"]].map(function (n) {
+            return { label: n[1], url: "https://pbs.twimg.com" + path + "?format=" + fmt + "&name=" + n[0], ext: fmt };
+        });
+    }
+
+    function getImageOptions(img) {
+        titleHint = "";
+        var u = "";
+        try { u = new URL(largestFromSrcset(img) || img.currentSrc || img.src, location.href).href; } catch (e) { return []; }
+        if (!/^https:\/\//i.test(u) || IMG_JUNK.test(u)) return [];
+        try { if (!ALLOWED_HOST.test(new URL(u).hostname)) return []; } catch (e) { return []; }
+        if (platform === "twitter") {
+            var rows = twitterImageRows(u);
+            if (rows) return rows;
+        }
+        var ext = imageExt(u);
+        return [{ label: ext === "gif" ? "gif" : "image: best available", url: u, ext: ext }];
+    }
+
     function pageUrlFor(videoEl) {
         if (platform === "twitter") {
             var id = statusId(videoEl);
@@ -316,6 +380,7 @@
     // Direct page-derived links first; your cobalt server fills in what the page can't give
     // (all of YouTube, audio-only, and any video the page doesn't expose as a plain file).
     async function getOptions(videoEl) {
+        if (videoEl && videoEl.tagName === "IMG") return getImageOptions(videoEl);
         var opts = await getNativeOptions(videoEl);
         var pageUrl = pageUrlFor(videoEl);
         var rows = [];
@@ -349,7 +414,7 @@
             .replace(/\s+/g, " ").trim();
     }
 
-    function buildName(label) {
+    function buildName(label, ext) {
         var cands = [titleHint];
         var og = document.querySelector('meta[property="og:title"]');
         if (og) cands.push(og.content);
@@ -361,7 +426,7 @@
         }
         if (!title) title = platform + "_" + String(Date.now()).slice(-8);
         var base = title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 70).trim() || "video";
-        return base + "_" + label.replace(/[^\w.-]+/g, "") + ".mp4";
+        return base + "_" + label.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "") + "." + (ext || "mp4");
     }
 
     function saveFile(url, name, onProgress) {
@@ -409,7 +474,7 @@
 
     var btn = el("div");
     btn.id = "svd-btn";
-    btn.title = "rip-it: download video";
+    btn.title = "rip-it: download";
     var ns = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -459,7 +524,7 @@
             status.textContent = opt.cobalt ? "Asking your cobalt server..." : "Starting download...";
             resolveOpt(opt).then(function (r) {
                 status.textContent = "Downloading...";
-                var name = r.filename || buildName(opt.label.replace(/\s*\(via.*$/, ""));
+                var name = r.filename || buildName(opt.label.replace(/\s*\(via.*$/, ""), opt.ext);
                 return saveFile(r.url, name, function (p) {
                     if (p.total) status.textContent = Math.round((p.loaded / p.total) * 100) + "%";
                 });
@@ -497,7 +562,7 @@
         x.addEventListener("click", closePanel);
         head.appendChild(x);
         panel.appendChild(head);
-        var msg = el("div", "svd-note", "Looking for the video file...");
+        var msg = el("div", "svd-note", "Looking for the file...");
         panel.appendChild(msg);
         panel.style.display = "flex";
 
@@ -506,7 +571,7 @@
         msg.remove();
         if (!opts.length) {
             panel.appendChild(el("div", "svd-note",
-                "No direct file found. This video probably streams in a format that can't be saved this way " +
+                "No direct file found. This probably streams in a format that can't be saved this way " +
                 "(or is private). Try yt-dlp for this one."));
             return;
         }
@@ -541,6 +606,18 @@
             if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom && r.width > 80 && r.height > 80) {
                 found = vids[i];
                 break;
+            }
+        }
+        if (!found) {
+            // no video under the cursor: look for a large picture (smallest match wins)
+            var imgs = document.querySelectorAll("img");
+            var bestArea = Infinity;
+            for (var k = 0; k < imgs.length; k++) {
+                var ir = imgs[k].getBoundingClientRect();
+                if (mx >= ir.left && mx <= ir.right && my >= ir.top && my <= ir.bottom && ir.width >= 150 && ir.height >= 150) {
+                    var area = ir.width * ir.height;
+                    if (area < bestArea && imageEligible(imgs[k])) { bestArea = area; found = imgs[k]; }
+                }
             }
         }
         activeVideo = found;
