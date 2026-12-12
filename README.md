@@ -6,9 +6,9 @@ hover a video or picture, click the button, pick an option.
 
 ## how it works
 
-- **x, tiktok, instagram, facebook:** reads the video file link straight from the page and downloads it from the site's own cdn. nothing is sent to a third-party server.
+- **x, tiktok, instagram, facebook:** reads the video file link straight from the page and downloads it from the site's own cdn. nothing is sent to a third-party server by the script.
 - **images and gifs:** pictures get a button too. on x it offers the original-size file and a large version; elsewhere it grabs the largest version the page has. real .gif files are saved as .gif. x "gifs" are really short mp4 videos, so they download as mp4. nothing is converted.
-- **x videos as gif:** the x panel has a "gif (converted in your browser)" row. it fetches the mp4 and turns it into a gif locally with a small built-in encoder (no server, no library). limits: clips up to 15 seconds, 400px wide, 10 frames per second, a fixed 252-colour palette with dithering, so it looks rougher than the video and files can be a few mb.
+- **x videos as gif:** the x panel has a "gif (converted in your browser)" row. it fetches the mp4 and turns it into a gif locally with a small built-in encoder (no server, no library). limits: clips up to 15 seconds, 480px on the long side, 10 frames per second, always even width and height, a fixed 252-colour palette with dithering, so it looks rougher than the video and files can be a few mb. note: some phones, galleries and chat apps (whatsapp especially) may not play these gifs; if so, send the mp4 instead, or use the row just above cobalt.tools, "gif via ezgif.com (third party)": it copies the video link and opens [ezgif.com](https://ezgif.com/video-to-gif), where you paste it into "or enter direct video url" and convert. ezgif sees that link, so only use it for videos you don't mind sharing the link of.
 - **youtube and audio-only:** a "cobalt.tools" row copies the page link and opens the official [cobalt.tools](https://cobalt.tools/) site. paste it there and download.
 - **optional:** if you run your own [cobalt](https://github.com/imputnet/cobalt) server, set `COBALT_URL` near the top of the script (and update the two `@connect` lines in the header) to get one-click youtube and mp3 downloads through your own server.
 
@@ -19,7 +19,7 @@ hover a video or picture, click the button, pick an option.
 
 ## safety
 
-- no third-party download servers, no api keys, no ads, no tracking.
+- the script talks to no third-party servers by itself. the "cobalt.tools" and "gif via ezgif.com" rows are manual: they copy a link and open that site only when you click, and that site then sees the link you paste. no api keys, no ads, no tracking.
 - only downloads https files from a short list of video cdn hosts (plus your own cobalt server if you set one).
 - the only other request is to x's own embed api, to find its mp4 links.
 - the interface is built without `innerHTML`.
