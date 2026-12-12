@@ -8,6 +8,7 @@ hover a video or picture, click the button, pick an option.
 
 - **x, tiktok, instagram, facebook:** reads the video file link straight from the page and downloads it from the site's own cdn. nothing is sent to a third-party server.
 - **images and gifs:** pictures get a button too. on x it offers the original-size file and a large version; elsewhere it grabs the largest version the page has. real .gif files are saved as .gif. x "gifs" are really short mp4 videos, so they download as mp4. nothing is converted.
+- **x videos as gif:** the x panel has a "gif (converted in your browser)" row. it fetches the mp4 and turns it into a gif locally with a small built-in encoder (no server, no library). limits: clips up to 15 seconds, 400px wide, 10 frames per second, a fixed 252-colour palette with dithering, so it looks rougher than the video and files can be a few mb.
 - **youtube and audio-only:** a "cobalt.tools" row copies the page link and opens the official [cobalt.tools](https://cobalt.tools/) site. paste it there and download.
 - **optional:** if you run your own [cobalt](https://github.com/imputnet/cobalt) server, set `COBALT_URL` near the top of the script (and update the two `@connect` lines in the header) to get one-click youtube and mp3 downloads through your own server.
 
