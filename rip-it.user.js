@@ -51,6 +51,7 @@
 //
 // Safety properties:
 //  - Only HTTPS media URLs on a small allow-list of video CDN hosts are ever downloaded.
+//  - On tiktok the hovered video's own page is loaded from tiktok.com (the site you are on) to read its data.
 //  - On reddit the post's own json is read from reddit.com (the site you are on), and the sound file
 //    is checked with a HEAD request to v.redd.it. Nothing else is contacted.
 //  - The "cobalt.tools" and "gif via ezgif.com" rows are manual: only when you click one is a link
@@ -212,6 +213,10 @@
     // Per-platform extraction
     // ---------------------------------------------------------------
     var titleHint = "";
+    var nativeNote = ""; // why no direct file was found (shown in the panel)
+    var pageSnippet = ""; // start of the last page tiktok returned, for the debug report
+    var TT_FRAME_MS = 12000; // how long to wait for the hidden page fallback
+    var ttFrame = null; // set when the hidden-page fallback is still available for this video
 
     function extractFacebook(videoEl) {
         var list = [];
@@ -240,8 +245,10 @@
         var list = [];
         collectMeta(list);
         collectFromVideoTags(list, document);
-        var scripts = document.querySelectorAll(
-            'script[id="__UNIVERSAL_DATA_FOR_REHYDRATION__"], script[id="SIGI_STATE"], script[id="__NEXT_DATA__"]');
+        // in the feed the data block belongs to some other video, so it is only used on a video page
+        var onVideoPage = /\/video\/\d/.test(location.pathname);
+        var scripts = onVideoPage ? document.querySelectorAll(
+            'script[id="__UNIVERSAL_DATA_FOR_REHYDRATION__"], script[id="SIGI_STATE"], script[id="__NEXT_DATA__"]') : [];
         for (var i = 0; i < scripts.length; i++) {
             var raw = scripts[i].textContent || "";
             ["playAddr", "play_addr", "downloadAddr", "download_addr"].forEach(function (k, idx) {
@@ -250,6 +257,174 @@
             });
         }
         return pickBest(list);
+    }
+
+    // TikTok: a page only carries the video it is about. In the feed, work out which video you are
+    // hovering (its link /@user/video/<id>), load that video's page from tiktok.com (the site you are
+    // on) and read its data block.
+    // the author's @name if it can be found near the player; tiktok loads a video by its id anyway
+    function tiktokHandle(el) {
+        for (var n = el, d = 0; n && d < 12; d++, n = n.parentElement) {
+            var a = n.querySelector && n.querySelector('a[href^="/@"]');
+            var m = a && (a.getAttribute("href") || "").match(/^\/(@[^/?#]+)/);
+            if (m) return m[1];
+        }
+        return "@i";
+    }
+
+    function tiktokRef(videoEl) {
+        var l = location.pathname.match(/^\/@[^/]+\/video\/(\d{6,25})/);
+        if (l) return { id: l[1], path: l[0] };
+        // the feed wraps each player in <div id="xgwrapper-<n>-<video id>">
+        var wrap = videoEl && videoEl.closest ? videoEl.closest('[id^="xgwrapper-"]') : null;
+        var wm = wrap && wrap.id.match(/^xgwrapper-[^-]+-(\d{6,25})/);
+        if (wm) return { id: wm[1], path: "/" + tiktokHandle(wrap) + "/video/" + wm[1] };
+        var n = videoEl;
+        for (var depth = 0; n && depth < 14; depth++, n = n.parentElement || (n.parentNode && n.parentNode.host)) {
+            if (!n.querySelectorAll) continue;
+            var links = n.querySelectorAll('a[href*="/video/"]'), ids = {}, first = null, count = 0;
+            for (var i = 0; i < links.length; i++) {
+                var m = (links[i].getAttribute("href") || "").match(/\/(@[^/?#]+)\/video\/(\d{6,25})/);
+                if (!m || ids[m[2]]) continue;
+                ids[m[2]] = 1;
+                count++;
+                if (!first) first = { id: m[2], path: "/" + m[1] + "/video/" + m[2] };
+            }
+            if (count === 1) return first;
+            if (count > 1) return null; // this container holds several videos: can't tell which one
+        }
+        return null;
+    }
+
+    // find the video object for this id anywhere in a data block (feeds list several videos)
+    function findItemById(root, id) {
+        var stack = [root], seen = 0, want = String(id);
+        while (stack.length && seen < 60000) {
+            var o = stack.pop();
+            seen++;
+            if (!o || typeof o !== "object") continue;
+            if (!Array.isArray(o) && String(o.id) === want && o.video && typeof o.video === "object") return o;
+            var ks = Object.keys(o);
+            for (var i = 0; i < ks.length; i++) {
+                var c = o[ks[i]];
+                if (c && typeof c === "object") stack.push(c);
+            }
+        }
+        return null;
+    }
+
+    function tiktokRowsFromData(data, id) {
+        var scope = data && data["__DEFAULT_SCOPE__"];
+        var detail = scope && scope["webapp.video-detail"];
+        var item = detail && detail.itemInfo && detail.itemInfo.itemStruct, differs = false;
+        if (item && item.video && id && item.id && String(item.id) !== String(id)) { differs = true; item = null; }
+        if ((!item || !item.video) && id) item = findItemById(data, id);
+        if (!item || !item.video) {
+            return { rows: [], note: differs ? "the page data was for a different video" : "the page had no video data (private, removed or region-locked?)" };
+        }
+        if (item.desc) titleHint = String(item.desc).slice(0, 80);
+        var v = item.video, rows = [], seen = {};
+        function add(label, u, height) {
+            var list = [];
+            pushCandidate(list, u, 0);
+            if (!list.length || seen[list[0].url] || /\.m3u8(\?|$)/i.test(list[0].url)) return;
+            seen[list[0].url] = 1;
+            rows.push({ label: label, url: list[0].url, height: height || 0 });
+        }
+        (Array.isArray(v.bitrateInfo) ? v.bitrateInfo : []).slice()
+            .sort(function (a, b) { return ((b && b.Bitrate) || 0) - ((a && a.Bitrate) || 0); })
+            .forEach(function (b, i) {
+                var pa = b && b.PlayAddr, urls = pa && pa.UrlList;
+                if (urls && urls[0]) add(i === 0 ? "Best quality (MP4)" : (pa.Height ? pa.Height + "p MP4" : "Alt " + i + " (MP4)"), urls[0], pa.Height);
+            });
+        add("Play link (MP4)", v.playAddr);
+        add("Download link (MP4)", v.downloadAddr);
+        return { rows: rows, note: rows.length ? "" : "the video data had no usable link" };
+    }
+
+    // Last resort: load the video's page the way a normal visit does, in a hidden frame with scripts
+    // switched off (so nothing plays and nothing runs), and read its data block.
+    function tiktokViaFrame(path, id) {
+        return new Promise(function (resolve) {
+            var f = document.createElement("iframe");
+            f.setAttribute("sandbox", "allow-same-origin");
+            f.setAttribute("aria-hidden", "true");
+            f.style.cssText = "position:fixed;left:-9999px;top:0;width:480px;height:800px;border:0;opacity:0;pointer-events:none";
+            var done = false, poll = null, timer = null;
+            function finish(rows, note) {
+                if (done) return;
+                done = true;
+                clearInterval(poll);
+                clearTimeout(timer);
+                try { f.remove(); } catch (e) { /* already gone */ }
+                resolve({ rows: rows, note: note });
+            }
+            poll = setInterval(function () {
+                try {
+                    var d = f.contentDocument;
+                    var sc = d && d.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+                    if (sc && sc.textContent) {
+                        var parsed = tiktokRowsFromData(JSON.parse(sc.textContent), id);
+                        finish(parsed.rows, parsed.note);
+                    }
+                } catch (e) { /* not loaded yet */ }
+            }, 300);
+            timer = setTimeout(function () { finish([], "the hidden page had no data block after " + Math.round(TT_FRAME_MS / 1000) + "s"); }, TT_FRAME_MS);
+            f.src = location.origin + path;
+            document.body.appendChild(f);
+        });
+    }
+
+    async function getTikTokOptions(videoEl) {
+        var ref = tiktokRef(videoEl);
+        if (!ref) { nativeNote = "couldn't tell which video you're hovering"; return []; }
+
+        // 1. the data already on this page (the feed lists the first few videos itself)
+        var inPage = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+        if (inPage) {
+            try {
+                var r0 = tiktokRowsFromData(JSON.parse(inPage.textContent), ref.id);
+                if (r0.rows.length) return r0.rows;
+            } catch (e) { /* fall through to loading the page */ }
+        }
+
+        // 2. load the video's page from tiktok.com
+        var paths = [ref.path], alt = "/@i/video/" + ref.id, firstNote = "";
+        if (paths[0] !== alt) paths.push(alt);
+        function why(t) { if (!firstNote) firstNote = t; }
+        for (var k = 0; k < paths.length; k++) {
+            try {
+                var res = await fetch(location.origin + paths[k], {
+                    credentials: "same-origin",
+                    headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" }
+                });
+                if (!res.ok) { why("tiktok answered " + res.status + " for video " + ref.id); continue; }
+                var html = await res.text();
+                var m = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
+                if (m) {
+                    var parsed = tiktokRowsFromData(JSON.parse(m[1]), ref.id);
+                    if (parsed.rows.length) return parsed.rows;
+                    why(parsed.note);
+                    continue;
+                }
+                // no data block: maybe the links are in the raw page text
+                var raw = [];
+                var rx = /"(?:playAddr|downloadAddr)"\s*:\s*"(https:[^"]+)"/g, rm, guard = 0;
+                while ((rm = rx.exec(html)) !== null && guard++ < 6) pushCandidate(raw, rm[1], 0);
+                if (raw.length) return raw.map(function (c, i) { return { label: i === 0 ? "Play link (MP4)" : "Link " + (i + 1) + " (MP4)", url: c.url }; });
+                var ct = res.headers && res.headers.get ? res.headers.get("content-type") : "";
+                pageSnippet = html.replace(/\s+/g, " ").slice(0, 200);
+                why("the video page had no data block (HTTP " + res.status + ", " + (ct || "unknown type") + ", " + html.length + " bytes" +
+                    (res.redirected ? ", redirected to " + res.url : "") + ")");
+            } catch (e) {
+                why("couldn't load the video page (" + e.message + ")");
+            }
+        }
+
+        // 3. hidden-page fallback is tried last, by the caller, after the quick methods
+        nativeNote = firstNote;
+        ttFrame = { path: ref.path, id: ref.id, firstNote: firstNote };
+        return [];
     }
 
     function statusId(videoEl) {
@@ -313,7 +488,17 @@
         var best = null;
         if (platform === "facebook") best = extractFacebook(videoEl);
         else if (platform === "instagram") best = extractInstagram(videoEl);
-        else if (platform === "tiktok") best = extractTikTok();
+        else if (platform === "tiktok") {
+            ttFrame = null;
+            var trows = await getTikTokOptions(videoEl);
+            if (trows.length) return trows;
+            best = extractTikTok();
+            if (!best && ttFrame) {
+                var fr = await tiktokViaFrame(ttFrame.path, ttFrame.id);
+                if (fr.rows.length) return fr.rows;
+                nativeNote = ttFrame.firstNote + (fr.note ? "; " + fr.note : "");
+            }
+        }
         return best ? [{ label: "Best available", url: best.url }] : [];
     }
 
@@ -458,13 +643,13 @@
     async function getRedditOptions(videoEl) {
         titleHint = "";
         var permalink = redditPermalink(videoEl);
-        if (!permalink) return [];
+        if (!permalink) { nativeNote = "couldn't find this post's link"; return []; }
         var j;
         try {
             var res = await fetch(location.origin + permalink.replace(/\/+$/, "") + ".json?raw_json=1", { headers: { Accept: "application/json" } });
-            if (!res.ok) return [];
+            if (!res.ok) { nativeNote = "reddit answered " + res.status; return []; }
             j = await res.json();
-        } catch (e) { return []; }
+        } catch (e) { nativeNote = "couldn't read the post data"; return []; }
         var d = j && j[0] && j[0].data && j[0].data.children && j[0].data.children[0] && j[0].data.children[0].data;
         if (!d) return [];
         if (d.crosspost_parent_list && d.crosspost_parent_list[0]) d = d.crosspost_parent_list[0];
@@ -527,9 +712,44 @@
         return location.origin + location.pathname + location.search;
     }
 
+    // layout report you can copy and paste to the developer when a file can't be found
+    function debugInfo(videoEl) {
+        var lines = ["rip-it debug", "page: " + location.href, "platform: " + platform, "reason: " + (nativeNote || "-")];
+        var n = videoEl, depth = 0;
+        for (; n && depth < 14; depth++, n = n.parentElement || (n.parentNode && n.parentNode.host)) {
+            if (!n.tagName) continue;
+            var attrs = [];
+            for (var i = 0; i < n.attributes.length && attrs.length < 8; i++) {
+                var a = n.attributes[i];
+                if (/^(id|class|data-e2e|data-id|data-video-id|data-index|role|href|src)$/.test(a.name) || /\d{12,}/.test(a.value)) {
+                    attrs.push(a.name + '="' + String(a.value).slice(0, 90) + '"');
+                }
+            }
+            lines.push(new Array(depth + 1).join("  ") + "<" + n.tagName.toLowerCase() + (attrs.length ? " " + attrs.join(" ") : "") + ">");
+        }
+        try {
+            var wr = document.querySelectorAll('[id^="xgwrapper-"]'), ids = [];
+            for (var w = 0; w < wr.length && w < 5; w++) ids.push(wr[w].id);
+            lines.push("player wrappers: " + (ids.join(", ") || "none"));
+        } catch (e) { /* ignore */ }
+        try {
+            var h = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+            var d = h && JSON.parse(h.textContent);
+            var sc = d && (d["__DEFAULT_SCOPE__"] || d);
+            lines.push("data scopes: " + (sc ? Object.keys(sc).map(function (k) {
+                var v = sc[k];
+                return k + (v && typeof v === "object" ? "{" + Object.keys(v).slice(0, 8).join(",") + "}" : "");
+            }).join(" ") : "no data block"));
+        } catch (e) { lines.push("data scopes: unreadable"); }
+        if (pageSnippet) lines.push("page start: " + pageSnippet);
+        return lines.join("\n");
+    }
+
     // Direct page-derived links first; your cobalt server fills in what the page can't give
     // (all of YouTube, audio-only, and any video the page doesn't expose as a plain file).
     async function getOptions(videoEl) {
+        nativeNote = "";
+        pageSnippet = "";
         if (videoEl && videoEl.tagName === "IMG" && platform !== "reddit") return getImageOptions(videoEl);
         var opts = platform === "reddit" ? await getRedditOptions(videoEl) : await getNativeOptions(videoEl);
         var pageUrl = pageUrlFor(videoEl);
@@ -563,7 +783,11 @@
         if (ezgifRow) rows.push(ezgifRow);
         // Official cobalt.tools website: copies this page's link, opens the site, you paste and download.
         rows.push({ label: "YouTube / audio / other: cobalt.tools", web: "https://cobalt.tools/", pageUrl: pageUrl });
-        return opts.concat(gifRows, rows);
+        var all = opts.concat(gifRows, rows);
+        if (!opts.length && platform !== "youtube") {
+            all.push({ label: "Copy debug info (to send to the developer)", debug: function () { return debugInfo(videoEl); } });
+        }
+        return all;
     }
 
     function resolveOpt(opt) {
@@ -997,6 +1221,17 @@
         row.appendChild(line);
         row.appendChild(status);
 
+        if (opt.debug) {
+            dl.textContent = "Copy";
+            cp.style.display = "none";
+            dl.addEventListener("click", function () {
+                navigator.clipboard.writeText(opt.debug()).then(function () {
+                    status.textContent = "Copied. It has the page address and layout, no cookies or logins. Paste it in the chat.";
+                }).catch(function () { status.textContent = "Couldn't copy automatically."; });
+            });
+            return row;
+        }
+
         if (opt.gif) {
             cp.style.display = "none";
             dl.addEventListener("click", function () {
@@ -1089,6 +1324,9 @@
         var opts = [];
         try { opts = await getOptions(videoEl); } catch (e) { opts = []; }
         msg.remove();
+        if (!opts.some(function (o) { return o.url || o.gif; })) {
+            panel.appendChild(el("div", "svd-note", "No direct file found" + (nativeNote ? " (" + nativeNote + ")" : "") + ". Try the options below, or yt-dlp."));
+        }
         if (!opts.length) {
             panel.appendChild(el("div", "svd-note",
                 "No direct file found. This probably streams in a format that can't be saved this way " +
