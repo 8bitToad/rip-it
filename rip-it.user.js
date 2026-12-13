@@ -18,6 +18,8 @@
 // @match        https://facebook.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      cdn.syndication.twimg.com
 // @connect      *.twimg.com
 // @connect      *.fbcdn.net
@@ -649,17 +651,28 @@
     // UI (DOM APIs only, no innerHTML)
     // ---------------------------------------------------------------
     var css = [
-        "#svd-btn{position:fixed;z-index:2147483640;width:40px;height:40px;border-radius:50%;display:none;align-items:center;justify-content:center;background:rgba(20,20,20,.88);color:#fff;border:1px solid rgba(255,255,255,.3);cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.5)}",
-        "#svd-btn:hover{background:#dc2626}",
+        "#svd-btn{position:fixed;z-index:2147483640;width:40px;height:40px;border-radius:50%;display:none;align-items:center;justify-content:center;background:var(--svd-bg,#0f172a);color:var(--svd-fg,#f1f5f9);border:1px solid var(--svd-line,rgba(255,255,255,.3));cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.5)}",
+        "#svd-btn:hover{background:var(--svd-accent,#2563eb);color:var(--svd-accent-fg,#fff)}",
         "#svd-btn svg{width:22px;height:22px;fill:currentColor;pointer-events:none}",
-        "#svd-panel{position:fixed;right:20px;bottom:20px;z-index:2147483645;width:340px;max-width:calc(100vw - 40px);display:none;flex-direction:column;gap:8px;padding:14px;border-radius:14px;background:#0f172a;color:#f1f5f9;font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 12px 36px rgba(0,0,0,.6);border:1px solid rgba(255,255,255,.14)}",
+        "#svd-panel{position:fixed;right:20px;bottom:20px;z-index:2147483645;width:340px;max-width:calc(100vw - 40px);display:none;flex-direction:column;gap:8px;padding:14px;border-radius:14px;background:var(--svd-bg,#0f172a);color:var(--svd-fg,#f1f5f9);font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 12px 36px rgba(0,0,0,.6);border:1px solid var(--svd-line,rgba(255,255,255,.14))}",
         "#svd-panel .svd-head{display:flex;justify-content:space-between;align-items:center;font-weight:700}",
-        "#svd-panel .svd-x{background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer}",
-        "#svd-panel .svd-row{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:rgba(30,41,59,.7);border-radius:8px}",
+        "#svd-panel .svd-tools{display:flex;align-items:center;gap:6px}",
+        "#svd-panel .svd-x,#svd-panel .svd-pal{background:none;border:none;color:var(--svd-muted,#94a3b8);cursor:pointer;padding:2px;display:flex;align-items:center}",
+        "#svd-panel .svd-x{font-size:18px;line-height:1}",
+        "#svd-panel .svd-x:hover,#svd-panel .svd-pal:hover{color:var(--svd-fg,#f1f5f9)}",
+        "#svd-panel .svd-pal svg{width:18px;height:18px;fill:currentColor;pointer-events:none}",
+        "#svd-panel .svd-row{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--svd-row,rgba(30,41,59,.7));border-radius:8px}",
         "#svd-panel .svd-line{display:flex;justify-content:space-between;align-items:center;gap:8px}",
-        "#svd-panel button.svd-b{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}",
-        "#svd-panel button.svd-c{background:rgba(255,255,255,.1)}",
-        "#svd-panel .svd-note{color:#94a3b8;font-size:12px}"
+        "#svd-panel button.svd-b{background:var(--svd-accent,#2563eb);color:var(--svd-accent-fg,#fff);border:none;border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}",
+        "#svd-panel button.svd-c{background:var(--svd-chip,rgba(255,255,255,.1));color:var(--svd-fg,#f1f5f9)}",
+        "#svd-panel .svd-note{color:var(--svd-muted,#94a3b8);font-size:12px}",
+        "#svd-panel .svd-theme{display:none;flex-direction:column;gap:8px;padding:10px;border-radius:8px;background:var(--svd-row,rgba(30,41,59,.7))}",
+        "#svd-panel .svd-trow{display:flex;align-items:center;gap:8px}",
+        "#svd-panel .svd-trow label{flex:1}",
+        "#svd-panel .svd-trow input[type=color]{width:34px;height:26px;padding:0;border:none;background:none;cursor:pointer}",
+        "#svd-panel input.svd-hex{width:78px;padding:4px 6px;border-radius:6px;border:1px solid var(--svd-line,rgba(255,255,255,.22));background:transparent;color:inherit;font:12px ui-monospace,Consolas,monospace}",
+        "#svd-panel input.svd-hex:focus{outline:2px solid var(--svd-accent,#2563eb);outline-offset:0}",
+        "#svd-panel input.svd-hex.svd-bad,#svd-panel input.svd-hex.svd-bad:focus{border-color:#ef4444;outline:2px solid #ef4444}"
     ].join("\n");
     var styleEl = document.createElement("style");
     styleEl.textContent = css;
@@ -689,6 +702,141 @@
     document.body.appendChild(panel);
 
     function closePanel() { panel.style.display = "none"; }
+
+    // ---------------------------------------------------------------
+    // Theme: accent colour + background colour (hex), saved in your userscript manager.
+    // Text and button colours are picked automatically so they stay readable.
+    // ---------------------------------------------------------------
+    var THEME_KEY = "rip-it-theme";
+    var THEME_DEFAULT = { accent: "#2563eb", bg: "#0f172a" };
+    var theme = { accent: THEME_DEFAULT.accent, bg: THEME_DEFAULT.bg };
+    var themeOpen = false;
+
+    function parseHex(str) {
+        var m = String(str || "").trim().match(/^#?([0-9a-f]{3}|[0-9a-f]{6})$/i);
+        if (!m) return null;
+        var h = m[1].toLowerCase();
+        if (h.length === 3) h = h.replace(/./g, function (c) { return c + c; });
+        return "#" + h;
+    }
+    function rgbOf(hex) {
+        return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+    }
+    function lum(hex) {
+        var c = rgbOf(hex).map(function (v) {
+            v /= 255;
+            return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    }
+    function mixHex(a, b, t) {
+        var x = rgbOf(a), y = rgbOf(b);
+        return "#" + [0, 1, 2].map(function (i) {
+            var v = Math.round(x[i] * (1 - t) + y[i] * t);
+            return (v < 16 ? "0" : "") + v.toString(16);
+        }).join("");
+    }
+    // white or near-black text, whichever contrasts more with this colour
+    function readableOn(hex) { return lum(hex) < 0.179 ? "#ffffff" : "#0b0f19"; }
+
+    function applyTheme() {
+        var fg = readableOn(theme.bg);
+        var vars = {
+            "--svd-bg": theme.bg,
+            "--svd-fg": fg,
+            "--svd-muted": mixHex(fg, theme.bg, 0.4),
+            "--svd-row": mixHex(theme.bg, fg, 0.08),
+            "--svd-chip": mixHex(theme.bg, fg, 0.16),
+            "--svd-line": mixHex(theme.bg, fg, 0.22),
+            "--svd-accent": theme.accent,
+            "--svd-accent-fg": readableOn(theme.accent)
+        };
+        [panel, btn].forEach(function (n) {
+            Object.keys(vars).forEach(function (k) { n.style.setProperty(k, vars[k]); });
+        });
+    }
+
+    function loadTheme() {
+        var raw = null;
+        try { raw = typeof GM_getValue === "function" ? GM_getValue(THEME_KEY, null) : localStorage.getItem(THEME_KEY); } catch (e) { raw = null; }
+        try {
+            var t = typeof raw === "string" ? JSON.parse(raw) : raw;
+            var a = t && parseHex(t.accent), b = t && parseHex(t.bg);
+            if (a) theme.accent = a;
+            if (b) theme.bg = b;
+        } catch (e) { /* keep defaults */ }
+    }
+    function saveTheme() {
+        var raw = JSON.stringify(theme);
+        try {
+            if (typeof GM_setValue === "function") GM_setValue(THEME_KEY, raw);
+            else localStorage.setItem(THEME_KEY, raw);
+        } catch (e) { /* not saved, still applied for this page */ }
+    }
+
+    function themeField(label, key) {
+        var row = el("div", "svd-trow");
+        row.appendChild(el("label", null, label));
+        var pick = el("input");
+        pick.type = "color";
+        pick.value = theme[key];
+        var hex = el("input", "svd-hex");
+        hex.type = "text";
+        hex.value = theme[key];
+        hex.maxLength = 7;
+        hex.spellcheck = false;
+        hex.setAttribute("aria-label", label + " hex code");
+        // keep the site's own keyboard shortcuts from firing while you type
+        ["keydown", "keypress", "keyup"].forEach(function (t) {
+            hex.addEventListener(t, function (e) { e.stopPropagation(); });
+        });
+        function set(v) { theme[key] = v; pick.value = v; applyTheme(); saveTheme(); }
+        hex.addEventListener("input", function () {
+            var v = parseHex(hex.value);
+            if (v) { hex.classList.remove("svd-bad"); set(v); } else hex.classList.add("svd-bad");
+        });
+        hex.addEventListener("blur", function () { hex.value = theme[key]; hex.classList.remove("svd-bad"); });
+        pick.addEventListener("input", function () { hex.value = pick.value; hex.classList.remove("svd-bad"); set(pick.value); });
+        row.appendChild(pick);
+        row.appendChild(hex);
+        row.sync = function () { pick.value = theme[key]; hex.value = theme[key]; hex.classList.remove("svd-bad"); };
+        return row;
+    }
+
+    function buildThemeBox() {
+        var box = el("div", "svd-theme");
+        var a = themeField("Accent color", "accent");
+        var b = themeField("Background", "bg");
+        var foot = el("div", "svd-trow");
+        foot.appendChild(el("span", "svd-note", "Hex like #ff5a5f. Saved for next time."));
+        var reset = el("button", "svd-b svd-c", "Reset");
+        reset.addEventListener("click", function () {
+            theme.accent = THEME_DEFAULT.accent;
+            theme.bg = THEME_DEFAULT.bg;
+            applyTheme();
+            saveTheme();
+            a.sync();
+            b.sync();
+        });
+        foot.appendChild(reset);
+        box.appendChild(a);
+        box.appendChild(b);
+        box.appendChild(foot);
+        box.style.display = themeOpen ? "flex" : "none";
+        return box;
+    }
+
+    function paletteIcon() {
+        var i = document.createElementNS(ns, "svg");
+        i.setAttribute("viewBox", "0 0 24 24");
+        var d = document.createElementNS(ns, "path");
+        d.setAttribute("d", "M12 3a9 9 0 0 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.3-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.3c2.8 0 5-2.2 5-5 0-4.4-4-7.4-9.3-7.4zM6.5 12a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z");
+        i.appendChild(d);
+        return i;
+    }
+
+    loadTheme();
+    applyTheme();
 
     function renderRow(opt) {
         var row = el("div", "svd-row");
@@ -773,10 +921,23 @@
         panel.textContent = "";
         var head = el("div", "svd-head");
         head.appendChild(el("span", null, "rip-it"));
+        var tools = el("span", "svd-tools");
+        var pal = el("button", "svd-pal");
+        pal.title = "Theme colors";
+        pal.setAttribute("aria-label", "Theme colors");
+        pal.appendChild(paletteIcon());
+        var themeBox = buildThemeBox();
+        pal.addEventListener("click", function () {
+            themeOpen = !themeOpen;
+            themeBox.style.display = themeOpen ? "flex" : "none";
+        });
         var x = el("button", "svd-x", "\u00D7");
         x.addEventListener("click", closePanel);
-        head.appendChild(x);
+        tools.appendChild(pal);
+        tools.appendChild(x);
+        head.appendChild(tools);
         panel.appendChild(head);
+        panel.appendChild(themeBox);
         var msg = el("div", "svd-note", "Looking for the file...");
         panel.appendChild(msg);
         panel.style.display = "flex";
