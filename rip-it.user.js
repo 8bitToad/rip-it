@@ -2,7 +2,7 @@
 // @name         rip-it
 // @namespace    rip-it.video.downloader
 // @version      1.1.0
-// @description  Download videos, images and gifs from X, TikTok, Instagram and Facebook straight from the page (X videos can also be saved as a gif, converted in your browser). YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
+// @description  Download videos, images and gifs from X, Reddit, TikTok, Instagram and Facebook straight from the page (X videos can also be saved as a gif). YouTube and audio open cobalt.tools (or your own cobalt server if you set one). No third-party download servers, no ads, no auto-update.
 // @match        https://*.youtube.com/*
 // @match        https://youtube.com/*
 // @match        https://youtu.be/*
@@ -16,6 +16,8 @@
 // @match        https://instagram.com/*
 // @match        https://*.facebook.com/*
 // @match        https://facebook.com/*
+// @match        https://*.reddit.com/*
+// @match        https://reddit.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
 // @grant        GM_getValue
@@ -29,6 +31,7 @@
 // @connect      *.tiktok.com
 // @connect      *.tiktokv.com
 // @connect      *.akamaized.net
+// @connect      *.redd.it
 // @connect      localhost
 // @connect      127.0.0.1
 // @noframes
@@ -48,6 +51,8 @@
 //
 // Safety properties:
 //  - Only HTTPS media URLs on a small allow-list of video CDN hosts are ever downloaded.
+//  - On reddit the post's own json is read from reddit.com (the site you are on), and the sound file
+//    is checked with a HEAD request to v.redd.it. Nothing else is contacted.
 //  - The "cobalt.tools" and "gif via ezgif.com" rows are manual: only when you click one is a link
 //    copied and that website opened. The script itself sends nothing there; once you paste the
 //    link, that site can see it.
@@ -66,7 +71,8 @@
         /(^|\.)tiktok\.com$/.test(host) ? "tiktok" :
         /(^|\.)instagram\.com$/.test(host) ? "instagram" :
         /(^|\.)facebook\.com$/.test(host) ? "facebook" :
-        /(^|\.)(youtube\.com|youtu\.be)$/.test(host) ? "youtube" : "";
+        /(^|\.)(youtube\.com|youtu\.be)$/.test(host) ? "youtube" :
+        /(^|\.)reddit\.com$/.test(host) ? "reddit" : "";
     if (!platform) return;
 
     // ---------------------------------------------------------------
@@ -119,7 +125,7 @@
     // ---------------------------------------------------------------
     // URL helpers
     // ---------------------------------------------------------------
-    var ALLOWED_HOST = /(^|\.)(twimg\.com|fbcdn\.net|cdninstagram\.com|tiktokcdn[a-z-]*\.com|tiktok\.com|tiktokv\.com|akamaized\.net)$/i;
+    var ALLOWED_HOST = /(^|\.)(twimg\.com|fbcdn\.net|cdninstagram\.com|tiktokcdn[a-z-]*\.com|tiktok\.com|tiktokv\.com|akamaized\.net|redd\.it)$/i;
     var JUNK = /\/obj\/eden-|\/obj\/ies-|apk_new|avatar|profile_image|thumbnail|favicon|sprite|logo\.|\.(jpe?g|webp|png|gif|css|js|json|woff2?)(\?|$)/i;
 
     function normalize(raw) {
@@ -375,7 +381,145 @@
         return [{ label: ext === "gif" ? "gif" : "image: best available", url: u, ext: ext }];
     }
 
+    // ---------------------------------------------------------------
+    // Reddit. The player streams through temporary blob links, so the post's own json
+    // (reddit.com/.../post.json, same site you are on) is read instead. Reddit keeps video
+    // and sound in two separate files on v.redd.it, so they are offered as two rows.
+    // ---------------------------------------------------------------
+    // every element at a screen point, including inside shadow roots (reddit's players live there)
+    function deepStack(x, y) {
+        var out = [];
+        (function dive(root, depth) {
+            if (depth > 6 || !root.elementsFromPoint) return;
+            root.elementsFromPoint(x, y).forEach(function (e) {
+                out.push(e);
+                if (e.shadowRoot) dive(e.shadowRoot, depth + 1);
+            });
+        })(document, 0);
+        return out;
+    }
+
+    function redditTargetAt(x, y) {
+        var stack = deepStack(x, y), img = null;
+        for (var i = 0; i < stack.length; i++) {
+            var e = stack[i];
+            if (!e.getBoundingClientRect) continue;
+            var r = e.getBoundingClientRect();
+            if (e.tagName === "VIDEO" && r.width > 80 && r.height > 80) return e;
+            if (!img && e.tagName === "IMG" && r.width >= 150 && r.height >= 150 && imageEligible(e)) img = e;
+        }
+        return img;
+    }
+
+    function redditPermalink(el) {
+        var p = "";
+        for (var n = el; n && !p; n = n.parentNode || n.host) {
+            if (!n.tagName) continue;
+            if (n.tagName.toLowerCase() === "shreddit-post") p = n.getAttribute("permalink") || "";
+            else if (n.classList && n.classList.contains("thing")) p = n.getAttribute("data-permalink") || "";
+        }
+        if (!p && /\/comments\//.test(location.pathname)) p = location.pathname;
+        if (!p) return "";
+        try { p = new URL(p, location.origin).pathname; } catch (e) { return ""; }
+        return /\/comments\/[a-z0-9]+/i.test(p) ? p : "";
+    }
+
+    var REDDIT_MIME = { "image/jpg": "jpg", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp" };
+
+    function redditSafe(u) {
+        var url = normalize(u);
+        try { return url && ALLOWED_HOST.test(new URL(url).hostname) ? url : ""; } catch (e) { return ""; }
+    }
+
+    function headOk(url) {
+        return new Promise(function (resolve) {
+            GM_xmlhttpRequest({
+                method: "HEAD",
+                url: url,
+                timeout: 8000,
+                onload: function (r) { resolve(r.status >= 200 && r.status < 300); },
+                onerror: function () { resolve(false); },
+                ontimeout: function () { resolve(false); }
+            });
+        });
+    }
+
+    // the sound file's name has changed over the years, so try the known ones
+    async function redditAudioFor(videoUrl) {
+        var base = videoUrl.replace(/DASH_[^/]*$/, "");
+        if (base === videoUrl) return "";
+        var names = ["DASH_AUDIO_128.mp4", "DASH_audio.mp4", "DASH_AUDIO_64.mp4"];
+        for (var i = 0; i < names.length; i++) {
+            if (await headOk(base + names[i])) return base + names[i];
+        }
+        return "";
+    }
+
+    async function getRedditOptions(videoEl) {
+        titleHint = "";
+        var permalink = redditPermalink(videoEl);
+        if (!permalink) return [];
+        var j;
+        try {
+            var res = await fetch(location.origin + permalink.replace(/\/+$/, "") + ".json?raw_json=1", { headers: { Accept: "application/json" } });
+            if (!res.ok) return [];
+            j = await res.json();
+        } catch (e) { return []; }
+        var d = j && j[0] && j[0].data && j[0].data.children && j[0].data.children[0] && j[0].data.children[0].data;
+        if (!d) return [];
+        if (d.crosspost_parent_list && d.crosspost_parent_list[0]) d = d.crosspost_parent_list[0];
+        if (d.title) titleHint = String(d.title).slice(0, 80);
+        var rows = [];
+
+        var rv = (d.secure_media && d.secure_media.reddit_video) || (d.media && d.media.reddit_video);
+        if (rv && rv.fallback_url) {
+            var v = redditSafe(String(rv.fallback_url).split("?")[0]);
+            if (v) {
+                var isGif = !!rv.is_gif;
+                rows.push({
+                    label: (rv.height ? rv.height + "p " : "") + (isGif ? "gif (mp4)" : "video (no sound)"),
+                    url: v, ext: "mp4", noSound: !isGif
+                });
+                if (!isGif && rv.has_audio !== false) {
+                    var a = await redditAudioFor(v);
+                    if (a) rows.push({ label: "audio only", url: a, ext: "m4a" });
+                }
+            }
+        }
+
+        if (!rows.length && d.is_gallery && d.media_metadata) {
+            var items = (d.gallery_data && d.gallery_data.items) ||
+                Object.keys(d.media_metadata).map(function (id) { return { media_id: id }; });
+            items.slice(0, 12).forEach(function (it, i) {
+                var m = d.media_metadata[it.media_id];
+                if (!m || (m.status && m.status !== "valid")) return;
+                var tag = (i + 1) + " of " + items.length;
+                if (m.e === "AnimatedImage" && m.s && (m.s.mp4 || m.s.gif)) {
+                    var au = redditSafe(m.s.mp4 || m.s.gif);
+                    if (au) rows.push({ label: "gif " + tag, url: au, ext: m.s.mp4 ? "mp4" : "gif" });
+                } else {
+                    var ext = REDDIT_MIME[m.m] || "jpg";
+                    var iu = redditSafe("https://i.redd.it/" + it.media_id + "." + ext);
+                    if (iu) rows.push({ label: "image " + tag, url: iu, ext: ext });
+                }
+            });
+        }
+
+        if (!rows.length) {
+            var pu = redditSafe(d.url_overridden_by_dest || d.url);
+            if (pu && /\.(jpe?g|png|gif|webp)(\?|$)/i.test(pu)) {
+                var pe = imageExt(pu);
+                rows.push({ label: pe === "gif" ? "gif" : "image: original", url: pu, ext: pe });
+            }
+        }
+        return rows;
+    }
+
     function pageUrlFor(videoEl) {
+        if (platform === "reddit") {
+            var pl = redditPermalink(videoEl);
+            if (pl) return location.origin + pl;
+        }
         if (platform === "twitter") {
             var id = statusId(videoEl);
             if (id) return "https://x.com/i/status/" + id;
@@ -386,8 +530,8 @@
     // Direct page-derived links first; your cobalt server fills in what the page can't give
     // (all of YouTube, audio-only, and any video the page doesn't expose as a plain file).
     async function getOptions(videoEl) {
-        if (videoEl && videoEl.tagName === "IMG") return getImageOptions(videoEl);
-        var opts = await getNativeOptions(videoEl);
+        if (videoEl && videoEl.tagName === "IMG" && platform !== "reddit") return getImageOptions(videoEl);
+        var opts = platform === "reddit" ? await getRedditOptions(videoEl) : await getNativeOptions(videoEl);
         var pageUrl = pageUrlFor(videoEl);
         var rows = [];
         var gifRows = [];
@@ -409,7 +553,7 @@
             };
         }
         if (COBALT_URL) {
-            if (!opts.length) {
+            if (!opts.length || opts.some(function (o) { return o.noSound; })) {
                 [["Best quality", "max"], ["1080p", "1080"], ["720p", "720"], ["480p", "480"]].forEach(function (q) {
                     rows.push({ label: q[0] + " (via your cobalt)", cobalt: { pageUrl: pageUrl, params: { videoQuality: q[1] } } });
                 });
@@ -952,6 +1096,9 @@
             return;
         }
         opts.forEach(function (o) { panel.appendChild(renderRow(o)); });
+        if (opts.some(function (o) { return o.noSound; })) {
+            panel.appendChild(el("div", "svd-note", "Reddit keeps video and sound in separate files, so the video row has no sound. Use the audio row for the sound, or cobalt for one file with both."));
+        }
         panel.appendChild(el("div", "svd-note", "Direct rows come from the site's own CDN; \"via your cobalt\" rows go through your own server only."));
     }
 
@@ -984,6 +1131,7 @@
                 break;
             }
         }
+        if (!found && platform === "reddit") found = redditTargetAt(mx, my);
         if (!found) {
             // no video under the cursor: look for a large picture (smallest match wins)
             var imgs = document.querySelectorAll("img");
